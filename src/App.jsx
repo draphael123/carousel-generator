@@ -1,10 +1,43 @@
-import React, { useState, useRef, useEffect } from 'react';
-import { Download, Sparkles, FileText, Link2, Wand2, ImagePlus } from 'lucide-react';
+import React, { useState, useRef, useEffect, useCallback } from 'react';
+import { Download, Sparkles, FileText, Wand2, ImagePlus, RotateCcw, Save } from 'lucide-react';
+import { exportAsText, saveDraft, loadDraft } from './utilities';
 
 // Design: Editorial/Magazine style with bold typography and sophisticated gradients
 // Inspired by modern content tools but with a distinctive creative edge
 
 const API_KEY = import.meta.env.VITE_ANTHROPIC_API_KEY;
+const DRAFT_KEY = 'carousel-generator-draft';
+const MAX_INPUT_CHARS = 50000;
+const RATE_LIMIT_MS = 3000;
+
+const SAMPLE_SLIDES = [
+  { type: 'hook', title: 'Stop Scrolling', subtitle: 'The ultimate guide to creating scroll-stopping carousels that convert', visual_note: 'Bold gradient' },
+  { type: 'content', number: 1, title: 'Hook Your Audience', body: 'The first slide needs to stop the scroll. Use pattern interrupts, bold claims, or curiosity gaps.', visual_note: 'Icon: magnet' },
+  { type: 'content', number: 2, title: 'One Idea Per Slide', body: 'Keep it simple. Each slide should convey one clear point. Less text, more impact.', visual_note: 'Icon: target' },
+  { type: 'content', number: 3, title: 'Strong Visual Hierarchy', body: 'Use size, weight, and spacing to guide the eye. Title first, then supporting text.', visual_note: 'Icon: layers' },
+  { type: 'cta', title: 'Start Creating', body: 'Save this for later and try it with your own content. Your audience is waiting.', visual_note: 'Arrow pointing right' }
+];
+
+const INPUT_HINTS = {
+  text: 'Paste your content as text—not links. For videos (YouTube, TikTok, etc.), copy the transcript first, then paste it here. Also works for articles, blog posts, and any long-form text.',
+  file: 'Upload .txt or .md files. For videos: export or copy the transcript to a file first, then upload. Links to videos do not work.'
+};
+
+const PLATFORM_DIMS = {
+  instagram: { width: 1080, height: 1080 },
+  tiktok: { width: 1080, height: 1920 },
+  youtube: { width: 1080, height: 1920 },
+  linkedin: { width: 1200, height: 627 },
+  pinterest: { width: 1000, height: 1500 }
+};
+
+const TONE_OPTIONS = [
+  { value: 'professional', label: 'Professional' },
+  { value: 'casual', label: 'Casual' },
+  { value: 'educational', label: 'Educational' },
+  { value: 'inspirational', label: 'Inspirational' },
+  { value: 'bold', label: 'Bold & Punchy' }
+];
 
 const getApiHeaders = () => {
   const headers = {
@@ -20,19 +53,43 @@ const getApiHeaders = () => {
 
 const CarouselGenerator = () => {
   const [input, setInput] = useState('');
-  const [inputType, setInputType] = useState('text'); // text, url, file
+  const [inputType, setInputType] = useState('text'); // text, file
   const [slides, setSlides] = useState([]);
   const [loading, setLoading] = useState(false);
-  const [platform, setPlatform] = useState('instagram'); // instagram, tiktok, youtube
+  const [platform, setPlatform] = useState('instagram');
+  const [loadingStep, setLoadingStep] = useState('');
+  const [lastGenerateTime, setLastGenerateTime] = useState(0);
+  const [tone, setTone] = useState('professional');
+  const [brandName, setBrandName] = useState(import.meta.env.VITE_BRAND_NAME || 'FOUNTAIN');
 
-  const platformNames = { instagram: 'Instagram', tiktok: 'TikTok', youtube: 'YouTube' };
+  const platformNames = { instagram: 'Instagram', tiktok: 'TikTok', youtube: 'YouTube', linkedin: 'LinkedIn', pinterest: 'Pinterest' };
   const [stylePreset, setStylePreset] = useState('modern');
   const [currentSlideIndex, setCurrentSlideIndex] = useState(0);
   const [error, setError] = useState(null);
   const canvasRef = useRef(null);
   const fileInputRef = useRef(null);
 
-  const isYouTubeUrl = (url) => /youtube\.com|youtu\.be/i.test(url || '');
+  // Load draft on mount
+  useEffect(() => {
+    const draft = loadDraft(DRAFT_KEY);
+    if (draft?.input && !draft?.slides?.length) {
+      setInput(draft.input);
+      setInputType(draft.inputType === 'file' ? 'file' : 'text');
+    }
+  }, []);
+
+  // Save draft when we have input or slides
+  useEffect(() => {
+    if (input.trim() || slides.length > 0) {
+      saveDraft(DRAFT_KEY, { input, inputType, slides, platform, stylePreset });
+    }
+  }, [input, inputType, slides, platform, stylePreset]);
+
+  const loadDemo = () => {
+    setSlides(SAMPLE_SLIDES);
+    setCurrentSlideIndex(0);
+    setError(null);
+  };
 
   const stylePresets = {
     modern: {
@@ -70,48 +127,24 @@ const CarouselGenerator = () => {
   // Parse content into carousel slides using Claude API
   const generateCarousel = async () => {
     setError(null);
+    if (input.length > MAX_INPUT_CHARS) {
+      setError(`Input too long. Maximum ${MAX_INPUT_CHARS.toLocaleString()} characters.`);
+      return;
+    }
+    const now = Date.now();
+    if (now - lastGenerateTime < RATE_LIMIT_MS) {
+      setError(`Please wait ${Math.ceil((RATE_LIMIT_MS - (now - lastGenerateTime)) / 1000)}s before generating again.`);
+      return;
+    }
     if (!API_KEY) {
       setError('API key not configured. Add VITE_ANTHROPIC_API_KEY to .env.local (get one at console.anthropic.com)');
       return;
     }
     setLoading(true);
+    setLastGenerateTime(now);
     try {
-      let contentToAnalyze = input;
-
-      // If URL, fetch the content first (requires web_fetch tool)
-      if (inputType === 'url' && input.trim().startsWith('http')) {
-        const fetchResponse = await fetch('https://api.anthropic.com/v1/messages', {
-          method: 'POST',
-          headers: getApiHeaders(),
-          body: JSON.stringify({
-            model: 'claude-sonnet-4-20250514',
-            max_tokens: 1000,
-            messages: [{
-              role: 'user',
-              content: `Extract the main text content from this URL for carousel creation: ${input}`
-            }],
-            tools: [{
-              type: 'web_fetch_20250108',
-              name: 'web_fetch'
-            }]
-          })
-        });
-        
-        let fetchData;
-        try {
-          fetchData = await fetchResponse.json();
-        } catch (e) {
-          throw new Error(`URL fetch failed (${fetchResponse.status}). YouTube videos aren't supported—try an article URL or paste text.`);
-        }
-        if (!fetchResponse.ok) {
-          throw new Error(fetchData.error?.message || `URL fetch failed: ${fetchResponse.status}`);
-        }
-        contentToAnalyze = fetchData.content
-          ?.filter(item => item.type === 'text')
-          ?.map(item => item.text)
-          ?.join('\n') || input;
-      }
-
+      const contentToAnalyze = input;
+      setLoadingStep('Generating carousel slides...');
       // Generate carousel breakdown
       const response = await fetch('https://api.anthropic.com/v1/messages', {
         method: 'POST',
@@ -124,6 +157,7 @@ const CarouselGenerator = () => {
             content: `You are a social media content strategist specializing in ${platform} carousels.
 
 Break down this long-form content into an engaging ${platform} carousel of 6-10 slides.
+Tone: ${tone}.
 
 Content:
 ${contentToAnalyze}
@@ -188,6 +222,7 @@ Make it punchy, scannable, and optimized for ${platform}. Each slide should stan
       setError(message);
     }
     setLoading(false);
+    setLoadingStep('');
   };
 
   // Render slide to canvas
@@ -197,11 +232,9 @@ Make it punchy, scannable, and optimized for ${platform}. Each slide should stan
 
     const ctx = canvas.getContext('2d');
     const style = stylePresets[stylePreset];
-    
-    // Instagram: 1080x1080, TikTok: 1080x1920
-    const width = 1080;
-    // Instagram: 1:1, TikTok/YouTube Shorts: 9:16
-    const height = platform === 'instagram' ? 1080 : 1920;
+    const dims = PLATFORM_DIMS[platform] || PLATFORM_DIMS.instagram;
+    const width = dims.width;
+    const height = dims.height;
     canvas.width = width;
     canvas.height = height;
 
@@ -258,10 +291,10 @@ Make it punchy, scannable, and optimized for ${platform}. Each slide should stan
     ctx.fillStyle = style.colors.text + '80';
     ctx.fillText(`${index + 1} / ${slides.length}`, 80, height - 50);
 
-    // Brand/logo area (placeholder)
+    // Brand/logo area
     ctx.font = `700 28px ${style.fonts.title}`;
     ctx.fillStyle = style.colors.accent;
-    ctx.fillText('FOUNTAIN', width - 240, height - 50);
+    ctx.fillText((brandName || 'BRAND').toUpperCase().slice(0, 20), width - 280, height - 50);
   };
 
   const wrapText = (ctx, text, maxWidth) => {
@@ -304,6 +337,20 @@ Make it punchy, scannable, and optimized for ${platform}. Each slide should stan
     }
   };
 
+  const updateSlide = (index, field, value) => {
+    setSlides(prev => prev.map((s, i) => i === index ? { ...s, [field]: value } : s));
+  };
+
+  const handleRetry = () => {
+    setError(null);
+    generateCarousel();
+  };
+
+  const handleSaveDraftOnError = () => {
+    saveDraft(DRAFT_KEY, { input, inputType, slides: [], platform, stylePreset });
+    setError(null);
+  };
+
   // Handle file upload
   const handleFileUpload = async (e) => {
     const file = e.target.files[0];
@@ -318,6 +365,32 @@ Make it punchy, scannable, and optimized for ${platform}. Each slide should stan
     reader.readAsText(file);
   };
 
+  const handleDrop = (e) => {
+    e.preventDefault();
+    const file = e.dataTransfer?.files?.[0];
+    if (file && /\.(txt|md)$/i.test(file.name)) {
+      const reader = new FileReader();
+      reader.onload = (ev) => { setInput(ev.target.result); setInputType('file'); };
+      reader.readAsText(file);
+    }
+  };
+
+  const handleDragOver = (e) => e.preventDefault();
+
+  // Keyboard shortcuts
+  useEffect(() => {
+    const handler = (e) => {
+      if (slides.length === 0) return;
+      if (e.key === 'ArrowLeft') {
+        setCurrentSlideIndex(i => Math.max(0, i - 1));
+      } else if (e.key === 'ArrowRight') {
+        setCurrentSlideIndex(i => Math.min(slides.length - 1, i + 1));
+      }
+    };
+    window.addEventListener('keydown', handler);
+    return () => window.removeEventListener('keydown', handler);
+  }, [slides.length]);
+
   // Re-render canvas when slide or style changes
   useEffect(() => {
     if (slides.length > 0 && currentSlideIndex < slides.length) {
@@ -325,7 +398,7 @@ Make it punchy, scannable, and optimized for ${platform}. Each slide should stan
         renderSlideToCanvas(slides[currentSlideIndex], currentSlideIndex);
       });
     }
-  }, [currentSlideIndex, slides, stylePreset, platform]);
+  }, [currentSlideIndex, slides, stylePreset, platform, brandName]);
 
   return (
     <div style={{
@@ -356,7 +429,7 @@ Make it punchy, scannable, and optimized for ${platform}. Each slide should stan
             borderRadius: '50%',
             animation: 'spin 1s linear infinite'
           }} />
-          <p style={{ fontSize: '18px', fontWeight: 600 }}>Generating carousel...</p>
+          <p style={{ fontSize: '18px', fontWeight: 600 }}>{loadingStep || 'Generating carousel...'}</p>
           <p style={{ fontSize: '14px', color: 'rgba(255,255,255,0.6)' }}>This usually takes 5–15 seconds</p>
         </div>
       )}
@@ -422,10 +495,10 @@ Make it punchy, scannable, and optimized for ${platform}. Each slide should stan
             border: '1px solid rgba(255,255,255,0.1)',
             backdropFilter: 'blur(10px)'
           }}>
-            {/* Platform & Style Selection */}
+            {/* Platform, Style, Tone */}
             <div style={{ 
               display: 'grid', 
-              gridTemplateColumns: '1fr 1fr', 
+              gridTemplateColumns: '1fr 1fr 1fr', 
               gap: '24px',
               marginBottom: '32px'
             }}>
@@ -441,8 +514,8 @@ Make it punchy, scannable, and optimized for ${platform}. Each slide should stan
                 }}>
                   Platform
                 </label>
-                <div style={{ display: 'flex', gap: '12px' }}>
-                  {['instagram', 'tiktok', 'youtube'].map(p => (
+                <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                  {['instagram', 'tiktok', 'youtube', 'linkedin', 'pinterest'].map(p => (
                     <button
                       key={p}
                       onClick={() => setPlatform(p)}
@@ -502,6 +575,37 @@ Make it punchy, scannable, and optimized for ${platform}. Each slide should stan
                   ))}
                 </select>
               </div>
+              <div>
+                <label style={{
+                  display: 'block',
+                  fontSize: '14px',
+                  fontWeight: '600',
+                  marginBottom: '12px',
+                  color: 'rgba(255,255,255,0.8)',
+                  textTransform: 'uppercase',
+                  letterSpacing: '0.05em'
+                }}>
+                  Tone
+                </label>
+                <select
+                  value={tone}
+                  onChange={(e) => setTone(e.target.value)}
+                  style={{
+                    width: '100%',
+                    padding: '16px',
+                    background: 'rgba(255,255,255,0.05)',
+                    border: '1px solid rgba(255,255,255,0.2)',
+                    borderRadius: '12px',
+                    color: '#fff',
+                    fontSize: '15px',
+                    cursor: 'pointer'
+                  }}
+                >
+                  {TONE_OPTIONS.map(opt => (
+                    <option key={opt.value} value={opt.value} style={{ background: '#1a1a2e' }}>{opt.label}</option>
+                  ))}
+                </select>
+              </div>
             </div>
 
             {/* Input Type Tabs */}
@@ -514,7 +618,6 @@ Make it punchy, scannable, and optimized for ${platform}. Each slide should stan
             }}>
               {[
                 { type: 'text', icon: FileText, label: 'Paste Text' },
-                { type: 'url', icon: Link2, label: 'From URL' },
                 { type: 'file', icon: ImagePlus, label: 'Upload File' }
               ].map(({ type, icon: Icon, label }) => (
                 <button
@@ -547,29 +650,50 @@ Make it punchy, scannable, and optimized for ${platform}. Each slide should stan
             </div>
 
             {/* Input Area */}
-            <textarea
-              value={input}
-              onChange={(e) => setInput(e.target.value)}
-              placeholder={
-                inputType === 'url' 
-                  ? 'Paste blog URL or article link...'
-                  : 'Paste your long-form content here...'
-              }
-              style={{
-                width: '100%',
-                minHeight: '300px',
-                padding: '24px',
-                background: 'rgba(0,0,0,0.3)',
-                border: '1px solid rgba(255,255,255,0.15)',
-                borderRadius: '16px',
-                color: '#fff',
-                fontSize: '16px',
-                lineHeight: '1.6',
-                fontFamily: "'Inter', sans-serif",
-                resize: 'vertical',
-                marginBottom: '24px'
-              }}
-            />
+            <div style={{
+              marginBottom: '16px',
+              padding: '12px 16px',
+              background: 'rgba(255,107,53,0.1)',
+              borderRadius: '12px',
+              border: '1px solid rgba(255,107,53,0.25)',
+              color: 'rgba(255,255,255,0.9)',
+              fontSize: '14px'
+            }}>
+              <strong>Paste text only—no links.</strong> For videos (YouTube, TikTok, Reels), copy the transcript first, then paste it here.
+            </div>
+            <div
+              onDrop={handleDrop}
+              onDragOver={handleDragOver}
+              style={{ marginBottom: '8px' }}
+            >
+              <textarea
+                value={input}
+                onChange={(e) => setInput(e.target.value)}
+                maxLength={MAX_INPUT_CHARS}
+                placeholder={
+                  inputType === 'file'
+                    ? 'Or drag & drop a .txt or .md file here...'
+                    : 'Paste your content here. For videos: copy the transcript first (e.g. YouTube → ⋮ → Show transcript → Copy), then paste. Also works for articles and blog posts.'
+                }
+                style={{
+                  width: '100%',
+                  minHeight: '300px',
+                  padding: '24px',
+                  background: 'rgba(0,0,0,0.3)',
+                  border: '2px dashed rgba(255,255,255,0.15)',
+                  borderRadius: '16px',
+                  color: '#fff',
+                  fontSize: '16px',
+                  lineHeight: '1.6',
+                  fontFamily: "'Inter', sans-serif",
+                  resize: 'vertical',
+                  marginBottom: '8px'
+                }}
+              />
+              <p style={{ fontSize: '13px', color: 'rgba(255,255,255,0.5)', margin: '0 0 16px 0' }}>
+                {INPUT_HINTS[inputType] || INPUT_HINTS.text} {input.length > 0 && `(${input.length.toLocaleString()}/${MAX_INPUT_CHARS.toLocaleString()} chars)`}
+              </p>
+            </div>
 
             <input
               ref={fileInputRef}
@@ -579,20 +703,6 @@ Make it punchy, scannable, and optimized for ${platform}. Each slide should stan
               style={{ display: 'none' }}
             />
 
-            {isYouTubeUrl(input) && inputType === 'url' && (
-              <div style={{
-                marginBottom: '16px',
-                padding: '14px',
-                background: 'rgba(255,193,7,0.15)',
-                borderRadius: '12px',
-                border: '1px solid rgba(255,193,7,0.3)',
-                color: '#FFC107',
-                fontSize: '14px'
-              }}>
-                YouTube URLs don't work well here—the app needs article/blog text. Try pasting a transcript or use "Paste Text" with your content.
-              </div>
-            )}
-
             {error && (
               <div style={{
                 marginBottom: '16px',
@@ -601,42 +711,86 @@ Make it punchy, scannable, and optimized for ${platform}. Each slide should stan
                 borderRadius: '12px',
                 border: '1px solid rgba(239,68,68,0.4)',
                 color: '#FCA5A5',
-                fontSize: '14px',
-                display: 'flex',
-                justifyContent: 'space-between',
-                alignItems: 'center',
-                gap: '12px'
+                fontSize: '14px'
               }}>
-                <span>{error}</span>
-                <button
-                  onClick={() => setError(null)}
-                  style={{
+                <div style={{ marginBottom: '12px' }}>{error}</div>
+                <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                  {input.trim() && (
+                    <>
+                      <button onClick={handleRetry} style={{
+                        background: 'linear-gradient(135deg, #FF6B35 0%, #F7931E 100%)',
+                        border: 'none',
+                        color: '#fff',
+                        padding: '6px 14px',
+                        borderRadius: '6px',
+                        cursor: 'pointer',
+                        fontSize: '13px',
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: '6px'
+                      }}>
+                        <RotateCcw size={14} /> Retry
+                      </button>
+                      <button onClick={handleSaveDraftOnError} style={{
+                        background: 'rgba(255,255,255,0.1)',
+                        border: '1px solid rgba(255,255,255,0.3)',
+                        color: '#fff',
+                        padding: '6px 14px',
+                        borderRadius: '6px',
+                        cursor: 'pointer',
+                        fontSize: '13px',
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: '6px'
+                      }}>
+                        <Save size={14} /> Save Draft
+                      </button>
+                    </>
+                  )}
+                  <button onClick={() => setError(null)} style={{
                     background: 'transparent',
                     border: '1px solid rgba(255,255,255,0.3)',
                     color: '#fff',
-                    padding: '4px 12px',
+                    padding: '6px 14px',
                     borderRadius: '6px',
                     cursor: 'pointer',
-                    fontSize: '12px',
-                    flexShrink: 0
-                  }}
-                >
-                  Dismiss
-                </button>
+                    fontSize: '13px'
+                  }}>
+                    Dismiss
+                  </button>
+                </div>
               </div>
             )}
 
             {!API_KEY && (
-              <p style={{
+              <div style={{
                 marginBottom: '16px',
-                padding: '12px',
-                background: 'rgba(255,107,53,0.2)',
-                borderRadius: '8px',
+                padding: '14px',
+                background: 'rgba(255,107,53,0.15)',
+                borderRadius: '12px',
+                border: '1px solid rgba(255,107,53,0.3)',
                 color: '#FF6B35',
-                fontSize: '14px'
+                fontSize: '14px',
+                display: 'flex',
+                justifyContent: 'space-between',
+                alignItems: 'center',
+                gap: '12px',
+                flexWrap: 'wrap'
               }}>
-                Set VITE_ANTHROPIC_API_KEY in .env.local to enable AI generation.
-              </p>
+                <span>No API key? Try the demo to explore the app.</span>
+                <button onClick={loadDemo} style={{
+                  background: 'linear-gradient(135deg, #FF6B35 0%, #F7931E 100%)',
+                  border: 'none',
+                  color: '#fff',
+                  padding: '10px 20px',
+                  borderRadius: '10px',
+                  cursor: 'pointer',
+                  fontWeight: 600,
+                  fontSize: '14px'
+                }}>
+                  Try Demo
+                </button>
+              </div>
             )}
 
             {/* Generate Button */}
@@ -697,13 +851,17 @@ Make it punchy, scannable, and optimized for ${platform}. Each slide should stan
                 />
               </div>
 
+              <p style={{ fontSize: '12px', color: 'rgba(255,255,255,0.4)', marginTop: '12px', textAlign: 'center' }}>
+                Use ← → arrow keys to navigate
+              </p>
               {/* Slide Navigation */}
               <div style={{
-                marginTop: '24px',
+                marginTop: '12px',
                 display: 'flex',
                 gap: '12px',
                 alignItems: 'center',
-                justifyContent: 'center'
+                justifyContent: 'center',
+                flexWrap: 'wrap'
               }}>
                 <button
                   onClick={() => setCurrentSlideIndex(Math.max(0, currentSlideIndex - 1))}
@@ -724,24 +882,38 @@ Make it punchy, scannable, and optimized for ${platform}. Each slide should stan
                 <div style={{
                   display: 'flex',
                   gap: '8px',
-                  padding: '0 16px'
+                  padding: '0 16px',
+                  maxWidth: '100%',
+                  overflowX: 'auto',
+                  flexWrap: 'wrap',
+                  justifyContent: 'center'
                 }}>
-                  {slides.map((_, idx) => (
+                  {slides.map((slide, idx) => (
                     <button
                       key={idx}
                       onClick={() => setCurrentSlideIndex(idx)}
+                      title={slide.title || `Slide ${idx + 1}`}
                       style={{
-                        width: '12px',
-                        height: '12px',
-                        borderRadius: '50%',
+                        minWidth: '48px',
+                        padding: '8px 10px',
+                        borderRadius: '8px',
                         background: idx === currentSlideIndex 
-                          ? '#FF6B35' 
-                          : 'rgba(255,255,255,0.3)',
-                        border: 'none',
+                          ? 'linear-gradient(135deg, #FF6B35 0%, #F7931E 100%)' 
+                          : 'rgba(255,255,255,0.1)',
+                        border: idx === currentSlideIndex ? 'none' : '1px solid rgba(255,255,255,0.2)',
+                        color: '#fff',
+                        fontSize: '12px',
+                        fontWeight: 600,
                         cursor: 'pointer',
-                        transition: 'all 0.2s ease'
+                        transition: 'all 0.2s ease',
+                        whiteSpace: 'nowrap',
+                        overflow: 'hidden',
+                        textOverflow: 'ellipsis',
+                        maxWidth: '120px'
                       }}
-                    />
+                    >
+                      {idx + 1}
+                    </button>
                   ))}
                 </div>
 
@@ -765,7 +937,7 @@ Make it punchy, scannable, and optimized for ${platform}. Each slide should stan
 
             {/* Slide Content & Controls */}
             <div>
-              {/* Current Slide Info */}
+              {/* Current Slide Info - Editable */}
               <div style={{
                 background: 'rgba(255,255,255,0.05)',
                 borderRadius: '20px',
@@ -780,24 +952,81 @@ Make it punchy, scannable, and optimized for ${platform}. Each slide should stan
                   color: '#FFD93D'
                 }}>
                   Slide {currentSlideIndex + 1} of {slides.length}
+                  {slides[currentSlideIndex]?.type && (
+                    <span style={{ fontSize: '12px', fontWeight: 500, color: 'rgba(255,255,255,0.5)', marginLeft: '8px' }}>
+                      ({slides[currentSlideIndex].type})
+                    </span>
+                  )}
                 </h3>
-                <div style={{
-                  fontSize: '14px',
-                  color: 'rgba(255,255,255,0.7)',
-                  lineHeight: '1.6'
-                }}>
-                  <p style={{ margin: '0 0 8px 0' }}>
-                    <strong>Type:</strong> {slides[currentSlideIndex]?.type}
-                  </p>
-                  <p style={{ margin: '0 0 8px 0' }}>
-                    <strong>Title:</strong> {slides[currentSlideIndex]?.title}
-                  </p>
-                  {slides[currentSlideIndex]?.body && (
-                    <p style={{ margin: '0' }}>
-                      <strong>Body:</strong> {slides[currentSlideIndex]?.body}
-                    </p>
+                <div style={{ fontSize: '14px', color: 'rgba(255,255,255,0.9)', lineHeight: '1.6' }}>
+                  <div style={{ marginBottom: '12px' }}>
+                    <label style={{ display: 'block', color: 'rgba(255,255,255,0.6)', marginBottom: '4px', fontSize: '12px' }}>Title</label>
+                    <input
+                      value={slides[currentSlideIndex]?.title || ''}
+                      onChange={(e) => updateSlide(currentSlideIndex, 'title', e.target.value)}
+                      style={{
+                        width: '100%',
+                        padding: '10px 12px',
+                        background: 'rgba(0,0,0,0.3)',
+                        border: '1px solid rgba(255,255,255,0.2)',
+                        borderRadius: '8px',
+                        color: '#fff',
+                        fontSize: '14px'
+                      }}
+                    />
+                  </div>
+                  {(slides[currentSlideIndex]?.subtitle !== undefined || slides[currentSlideIndex]?.body !== undefined) && (
+                    <div style={{ marginBottom: '12px' }}>
+                      <label style={{ display: 'block', color: 'rgba(255,255,255,0.6)', marginBottom: '4px', fontSize: '12px' }}>
+                        {slides[currentSlideIndex]?.type === 'hook' ? 'Subtitle' : 'Body'}
+                      </label>
+                      <textarea
+                        value={slides[currentSlideIndex]?.subtitle || slides[currentSlideIndex]?.body || ''}
+                        onChange={(e) => {
+                          const field = slides[currentSlideIndex]?.type === 'hook' ? 'subtitle' : 'body';
+                          updateSlide(currentSlideIndex, field, e.target.value);
+                        }}
+                        rows={3}
+                        style={{
+                          width: '100%',
+                          padding: '10px 12px',
+                          background: 'rgba(0,0,0,0.3)',
+                          border: '1px solid rgba(255,255,255,0.2)',
+                          borderRadius: '8px',
+                          color: '#fff',
+                          fontSize: '14px',
+                          resize: 'vertical'
+                        }}
+                      />
+                    </div>
                   )}
                 </div>
+              </div>
+
+              {/* Brand Name */}
+              <div style={{
+                background: 'rgba(255,255,255,0.05)',
+                borderRadius: '20px',
+                padding: '20px',
+                border: '1px solid rgba(255,255,255,0.1)',
+                marginBottom: '24px'
+              }}>
+                <label style={{ display: 'block', fontSize: '12px', color: 'rgba(255,255,255,0.6)', marginBottom: '8px' }}>Brand name (on slides)</label>
+                <input
+                  value={brandName}
+                  onChange={(e) => setBrandName(e.target.value)}
+                  placeholder="FOUNTAIN"
+                  maxLength={20}
+                  style={{
+                    width: '100%',
+                    padding: '10px 12px',
+                    background: 'rgba(0,0,0,0.3)',
+                    border: '1px solid rgba(255,255,255,0.2)',
+                    borderRadius: '8px',
+                    color: '#fff',
+                    fontSize: '14px'
+                  }}
+                />
               </div>
 
               {/* Download Controls */}
@@ -817,6 +1046,26 @@ Make it punchy, scannable, and optimized for ${platform}. Each slide should stan
                   Export Options
                 </h4>
                 <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
+                  <button
+                    onClick={() => exportAsText(slides)}
+                    style={{
+                      padding: '14px',
+                      background: 'rgba(255,255,255,0.08)',
+                      border: '1px solid rgba(255,255,255,0.2)',
+                      borderRadius: '12px',
+                      color: '#fff',
+                      fontSize: '15px',
+                      fontWeight: '600',
+                      cursor: 'pointer',
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      gap: '8px'
+                    }}
+                  >
+                    <FileText size={18} />
+                    Export Slide Text (.txt)
+                  </button>
                   <button
                     onClick={() => downloadSlide(currentSlideIndex)}
                     style={{
